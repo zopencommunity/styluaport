@@ -1,0 +1,237 @@
+# bump: stylua-version /STYLUA_VERSION="(.*)"/ https://github.com/JohnnyMorganz/StyLua.git|semver:*
+STYLUA_VERSION="2.7.0"
+
+###
+### Build control file for the stylua port
+###
+### RUST CLI BINARY PORT: StyLua — an opinionated Lua code formatter.
+### Cross-compiled on LoP (Linux on Power) with IBM's s390x-ibm-zos
+### rustc, linked natively on z/OS with clang++.
+###
+### z/OS notes:
+### - The final link uses the z/OS binder (not LLVM LTO), so LTO is off
+###   and the binary is larger than a Linux release build.
+### - GOFF drops Rust weak symbols -> rust_alloc_shims.c provides them.
+### - zos_shims.o bridges _posix_getpwuid_r/_posix_getgrgid_r to LE names.
+###
+
+export ZOPEN_PROJECT_NAME="stylua"
+export ZOPEN_BUILD_LINE="STABLE"
+export ZOPEN_STABLE_URL="https://github.com/JohnnyMorganz/StyLua.git"
+export ZOPEN_STABLE_TAG="v${STYLUA_VERSION}"
+export ZOPEN_STABLE_DEPS="coreutils zoslib"
+export ZOPEN_DEV_URL="https://github.com/JohnnyMorganz/StyLua.git"
+export ZOPEN_DEV_DEPS="coreutils zoslib"
+export ZOPEN_CATEGORIES="development utilities"
+export ZOPEN_RUNTIME_DEPS=""
+
+export ZOPEN_MAKE="zopen_custom_build"
+export ZOPEN_CHECK="zopen_check"
+export ZOPEN_INSTALL="zopen_install_all"
+export ZOPEN_COMP=skip
+export ZOPEN_BOOTSTRAP="skip"
+export ZOPEN_CONFIGURE=skip
+
+ZOS_CLANGXX="${ZOS_CLANGXX:-$(command -v clang++ 2>/dev/null || echo /home/haritha/install_test/usr/lpp/IBM/oelcpp/v3r0/bin/clang++)}"
+ZOS_CLANG="${ZOS_CLANG:-$(command -v clang 2>/dev/null || echo /home/haritha/install_test/usr/lpp/IBM/oelcpp/v3r0/bin/clang)}"
+
+if [ -z "${ZOPEN_LOP_LIB}" ]; then
+  if [ -f "${MYDIR}/zopen-lop-lib" ]; then
+    ZOPEN_LOP_LIB="${MYDIR}/zopen-lop-lib"
+  else
+    printError "zopen-lop-lib not found (set ZOPEN_LOP_LIB)"
+    return 4
+  fi
+fi
+. "${ZOPEN_LOP_LIB}"
+
+ZOPEN_LOP_SUPPORT_DIR="${ZOPEN_LOP_SUPPORT_DIR:-$(dirname "${ZOPEN_LOP_LIB}")/lop-support}"
+
+zopen_get_version() {
+  echo "${STYLUA_VERSION}"
+}
+
+zopen_init() {
+  # Pre-built binary already present? skip the LoP leg
+  if [ -f "stylua" ] && [ -f "lib/stylua_all.a" ]; then
+    echo "[INFO] Pre-built stylua already present"
+    return 0
+  fi
+
+  lop_check || return 4
+
+  ST_PORT_DIR=$(cd .. && pwd)
+  echo "[INFO] Packaging stylua sources for LoP..."
+  SRC_TARBALL="/tmp/stylua_src_$$.tar"
+  GTAR="/home/haritha/zopen_23may/zopen/usr/local/altbin/tar"
+  [ -x "${GTAR}" ] || GTAR="$(command -v gtar 2>/dev/null || command -v tar 2>/dev/null || echo /bin/tar)"
+  "${GTAR}" cf "${SRC_TARBALL}" --exclude=.git --exclude=target --exclude=node_modules . || {
+    printError "failed to create source tarball"; return 4
+  }
+
+  ${LOP_SSH} "${LOP_HOST}" "rm -rf ${LOP_WORK_DIR} && mkdir -p ${LOP_WORK_DIR}" || return 4
+  lop_put_file "${SRC_TARBALL}" "${LOP_WORK_DIR}/src.tar" || { rm -f "${SRC_TARBALL}"; return 4; }
+  rm -f "${SRC_TARBALL}"
+
+  echo "[INFO] Building stylua on LoP..."
+  if ! lop_stylua_build; then
+    printError "stylua build on LoP failed"
+    lop_cleanup
+    return 4
+  fi
+
+  mkdir -p lib
+  NOBJS=$(lop_rust_retrieve "lib/stylua_all.a") || {
+    printError "object retrieval failed"
+    lop_cleanup
+    return 4
+  }
+  echo "[INFO] ${NOBJS} GOFF objects archived"
+  lop_cleanup force
+
+  # link the executable on z/OS
+  echo "[INFO] Linking stylua binary on z/OS..."
+
+  # rust_alloc_shims.c — GOFF drops the weak __rust_alloc family
+  cat > rust_alloc_shims.c <<'SHIMEOF'
+#include <stdlib.h>
+#include <string.h>
+void *__rust_alloc(unsigned long size, unsigned long align) {
+    void *p = 0;
+    if (posix_memalign(&p, align > 8 ? align : 8, size) != 0) return 0;
+    return p;
+}
+void __rust_dealloc(void *ptr, unsigned long s, unsigned long a) { free(ptr); }
+void *__rust_alloc_zeroed(unsigned long size, unsigned long align) {
+    void *p = __rust_alloc(size, align);
+    if (p) memset(p, 0, size);
+    return p;
+}
+void *__rust_realloc(void *ptr, unsigned long s, unsigned long a, unsigned long n) {
+    void *p = __rust_alloc(n, a);
+    if (p) { memcpy(p, ptr, n); free(ptr); }
+    return p;
+}
+SHIMEOF
+  chtag -tc ISO8859-1 rust_alloc_shims.c 2>/dev/null
+  "${ZOS_CLANG}" -mzos-target=zosv2r5 -march=z13 -fzos-le-char-mode=ascii \
+    -c rust_alloc_shims.c -o rust_alloc_shims.o || return 4
+
+  "${ZOS_CLANGXX}" -mzos-target=zosv2r5 -march=z13 -fzos-le-char-mode=ascii \
+    -o stylua lib/stylua_all.a rust_alloc_shims.o \
+    -L"${ZOSLIB_HOME}/lib" -lzoslib \
+    "${ZOPEN_LOP_SUPPORT_DIR}/zos_shims.o" || {
+    printError "failed to link stylua"
+    return 4
+  }
+  rm -f rust_alloc_shims.c rust_alloc_shims.o
+  chmod 755 stylua
+  ls -lh stylua
+  return 0
+}
+
+lop_stylua_build() {
+  ${LOP_SSH} "${LOP_HOST}" \
+    WORK_DIR="${LOP_WORK_DIR}" \
+    RUSTC_BIN="${LOP_RUSTC}" \
+    CARGO_BIN="${LOP_CARGO}" \
+    CARGO_HOME_BIN="${LOP_CARGO_HOME_BIN}" \
+    RUST_TARGET_TRIPLE="${RUST_TARGET}" \
+    LLVM_AR_BIN="${LOP_LLVM_AR}" \
+    LLC_BIN="${LOP_LLC}" \
+    bash <<'LOP_ST_EOF'
+set -e
+cd "$WORK_DIR"
+mkdir -p src && tar xf src.tar -C src
+cd src
+
+export PATH="$CARGO_HOME_BIN:$PATH"
+export RUSTC="$RUSTC_BIN"
+
+# z/OS crate overlays (extend here if the build pulls a blocker crate)
+if [ -f /home/Harithamma-D/rust_overlays/libc-zos/Cargo.toml ]; then
+  cat >> Cargo.toml <<'WSEOF'
+
+[patch.crates-io]
+libc = { path = "/home/Harithamma-D/rust_overlays/libc-zos" }
+WSEOF
+fi
+
+echo "[LoP] cargo build --release stylua (bin link failure is EXPECTED)"
+"$CARGO_BIN" build --release --target "$RUST_TARGET_TRIPLE" --bin stylua > /tmp/stylua_cargo.log 2>&1 || true
+
+D=target/$RUST_TARGET_TRIPLE/release/deps
+ls $D/stylua-*.rcgu.o >/dev/null 2>&1 || { echo "[LoP] ERROR: stylua bin objects missing"; tail -40 /tmp/stylua_cargo.log; exit 1; }
+
+SYSROOT=$("$RUSTC_BIN" --print sysroot)
+mkdir -p "$WORK_DIR/objflat"
+i=0
+for lib in "$D"/lib*.rlib; do
+  case "$(basename $lib)" in *.old) continue;; esac
+  d="$WORK_DIR/x$i"; mkdir -p "$d"
+  (cd "$d" && "$LLVM_AR_BIN" x "$lib" 2>/dev/null || true)
+  i=$((i+1))
+done
+for lib in "$SYSROOT"/lib/rustlib/$RUST_TARGET_TRIPLE/lib/*.rlib; do
+  case "$lib" in *.old) continue;; esac
+  d="$WORK_DIR/x$i"; mkdir -p "$d"
+  (cd "$d" && "$LLVM_AR_BIN" x "$lib" 2>/dev/null || true)
+  i=$((i+1))
+done
+# the bin crate's own codegen objects:
+cp "$D"/stylua-*.rcgu.o "$WORK_DIR/objflat/" 2>/dev/null
+for st_d in "$WORK_DIR"/x*; do
+  [ -d "$st_d" ] || continue
+  for f in "$st_d"/*.o; do
+    [ -f "$f" ] || continue
+    m=$(xxd -p -l 2 "$f" 2>/dev/null || echo xx)
+    if [ "$m" = "4243" ]; then
+      "$LLC_BIN" -mtriple=$RUST_TARGET_TRIPLE -filetype=obj -relocation-model=pic -o "$WORK_DIR/objflat/$(basename $st_d)_$(basename $f)" "$f"
+    elif [ "$m" = "03f0" ]; then
+      cp "$f" "$WORK_DIR/objflat/$(basename $st_d)_$(basename $f)"
+    fi
+  done
+done
+rm -rf "$WORK_DIR"/x*
+N=$(ls "$WORK_DIR"/objflat/*.o | wc -l)
+echo "[LoP] collected $N GOFF objects"
+[ "$N" -gt 0 ] || { echo "[LoP] ERROR: no objects collected"; exit 1; }
+tar czf "$WORK_DIR/objects.tar.gz" --owner=0 --group=0 --numeric-owner -C "$WORK_DIR/objflat" .
+echo "[LoP] LOP_STYLUA_BUILD_DONE"
+LOP_ST_EOF
+}
+
+zopen_check() {
+  # smoke test: format a small Lua snippet and compare output
+  ST_PORT_DIR=$(cd .. && pwd)
+  CHECK_SH="${ST_PORT_DIR}/patches/smoke_test.sh"
+  [ -f "${CHECK_SH}" ] || { echo "[INFO] no smoke test script; skipping"; return 0; }
+  LIBPATH="${ZOSLIB_HOME}/lib:${LIBPATH}" bash "${CHECK_SH}" ./stylua || return 1
+  return 0
+}
+
+zopen_check_results() {
+  dir="$1"
+  pfx="$2"
+  chk="$1/$2_check.log"
+  passed=$(grep -c "SMOKE_TOTAL=1 ok" "${chk}" 2>/dev/null); passed=${passed:-0}
+  runs=$(grep -c "SMOKE_TOTAL=" "${chk}" 2>/dev/null); runs=${runs:-0}
+  failures=$((runs - passed))
+  echo "actualFailures:${failures}"
+  echo "totalTests:${runs}"
+  echo "expectedFailures:0"
+  echo "expectedTotalTests:1"
+}
+
+zopen_custom_build() {
+  # z/OS port: custom build - the binary was linked in zopen_init
+  [ -x ./stylua ] || { printError "stylua binary missing (zopen_init failed?)"; return 1; }
+  return 0
+}
+
+zopen_install_all() {
+  mkdir -p "${ZOPEN_INSTALL_DIR}/bin"
+  cp ./stylua "${ZOPEN_INSTALL_DIR}/bin/stylua"
+  chmod 755 "${ZOPEN_INSTALL_DIR}/bin/stylua"
+  return 0
+}
