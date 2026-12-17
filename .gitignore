@@ -9,3 +9,6 @@ install/
 # Ignore source directories created by zopen-build
 stylua/
 stylua-*/
+
+# Ignore source directories created by zopen-build
+StyLua/
