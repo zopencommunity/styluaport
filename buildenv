@@ -43,6 +43,19 @@ ZOPEN_LOP_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/zopen-lop-lib"
 
 ZOPEN_LOP_SUPPORT_DIR="${ZOPEN_LOP_SUPPORT_DIR:-$(dirname "${ZOPEN_LOP_LIB}")/lop-support}"
 
+# Compile the port's C link shims natively on z/OS (the committed artifacts
+# are sources only - .o files are produced here, every build, fresh).
+zopen_compile_lop_shims() {
+  local f
+  for f in "${ZOPEN_LOP_SUPPORT_DIR}"/*.c; do
+    [ -f "${f}" ] || continue
+    "${ZOS_CLANG}" -mzos-target=zosv2r5 -march=z13 -fzos-le-char-mode=ascii \
+      -c "${f}" -o "${f%.c}.o" || return 4
+  done
+  return 0
+}
+
+
 # LoP cross-compilation host and toolchain (IBM s390x-ibm-zos rustc 1.86;
 # the matching cargo 1.86 lives under ~/.rustup — ~/.cargo/bin/cargo is 1.98
 # and emits flags rustc 1.86 rejects)
@@ -98,6 +111,8 @@ zopen_init() {
 
   # link the executable on z/OS
   echo "[INFO] Linking stylua binary on z/OS..."
+
+  zopen_compile_lop_shims || { printError "failed to compile link shims"; return 4; }
 
   # rust_alloc_shims.c — GOFF drops the weak __rust_alloc family
   cat > rust_alloc_shims.c <<'SHIMEOF'
@@ -177,13 +192,13 @@ export RUSTC="$RUSTC_BIN"
 echo "[LoP] cargo build --release stylua (bin link failure is EXPECTED)"
 "$CARGO_BIN" build --release --target "$RUST_TARGET_TRIPLE" --bin stylua > /tmp/stylua_cargo.log 2>&1 || true
 
-D="$WORK_DIR/src/target/$RUST_TARGET_TRIPLE/release/deps"
-ls $D/stylua-*.rcgu.o >/dev/null 2>&1 || { echo "[LoP] ERROR: stylua bin objects missing"; tail -40 /tmp/stylua_cargo.log; exit 1; }
+R="$WORK_DIR/src/target/$RUST_TARGET_TRIPLE/release"
+find "$R" -name "*.rcgu.o" | grep -q . || { echo "[LoP] ERROR: bin objects missing"; tail -40 /tmp/stylua_cargo.log; exit 1; }
 
 SYSROOT=$("$RUSTC_BIN" --print sysroot)
 mkdir -p "$WORK_DIR/objflat"
 i=0
-for lib in "$D"/lib*.rlib; do
+for lib in $(find "$R" -name "*.rlib"); do
   case "$(basename $lib)" in *.old) continue;; esac
   d="$WORK_DIR/x$i"; mkdir -p "$d"
   (cd "$d" && "$LLVM_AR_BIN" x "$lib" 2>/dev/null || true)
@@ -196,7 +211,7 @@ for lib in "$SYSROOT"/lib/rustlib/$RUST_TARGET_TRIPLE/lib/*.rlib; do
   i=$((i+1))
 done
 # the bin crate's own codegen objects:
-cp "$D"/stylua-*.rcgu.o "$WORK_DIR/objflat/" 2>/dev/null
+find "$R" -name "*.rcgu.o" -exec cp {} "$WORK_DIR/objflat/" \; 2>/dev/null
 for st_d in "$WORK_DIR"/x*; do
   [ -d "$st_d" ] || continue
   for f in "$st_d"/*.o; do
