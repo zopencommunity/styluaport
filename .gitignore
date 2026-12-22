@@ -9,3 +9,9 @@ install/
 # Ignore source directories created by zopen-build
 stylua/
 stylua-*/
+
+# Ignore source directories created by zopen-build
+StyLua/
+
+# build-generated link shims (compiled by zopen_compile_lop_shims)
+lop-support/*.o
