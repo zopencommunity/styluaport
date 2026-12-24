@@ -23,7 +23,7 @@ index 437a385..99ad21a 100644
 +[patch.crates-io]
 +# stock libc has no z/OS support; use the z/OS libc overlay on the LoP
 +# build machine (~/rust_overlays/libc-zos)
-+libc = { path = "/home/Harithamma-D/rust_overlays/libc-zos" }
++libc = { path = "@RUST_OVERLAYS@/libc-zos" }
 +
 +[profile.release]
 +# LTO is impossible: the final link is the z/OS binder, not LLVM
